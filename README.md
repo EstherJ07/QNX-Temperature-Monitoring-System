@@ -50,50 +50,55 @@ The DHT11 sensor collects environmental data and sends it to the Raspberry Pi. T
 
 ### Architecture Diagram
 
-```text
-        +----------------------+
-        |     DHT11 Sensor     |
-        | Temperature &        |
-        | Humidity Measurement |
-        +----------+-----------+
-                   |
-                   v
-        +----------------------+
-        |     Raspberry Pi 4   |
-        |   Hardware Platform  |
-        +----------+-----------+
-                   |
-                   v
-        +----------------------+
-        |    QNX Neutrino RTOS |
-        |                      |
-        |  Temperature Monitor |
-        |      Embedded C      |
-        +----------+-----------+
-                   |
-                   v
-        +----------------------+
-        |   GPIO Resource      |
-        |      Manager         |
-        |   /dev/gpio/msg      |
-        +----------+-----------+
-                   |
-             MsgSend() IPC
-                   |
-                   v
-        +----------------------+
-        | Temperature Decision |
-        |       Making         |
-        +----------+-----------+
-                   |
-          +--------+--------+
-          |        |        |
-          v        v        v
-        GREEN    YELLOW     RED
-         LED       LED      LED
-       NORMAL   MODERATE  EXTREME
-```
+```mermaid
+flowchart TD
+    A([START]) --> B[Initialize QNX Application]
+    B --> C[Open GPIO Resource Manager]
+    C --> D{GPIO Manager Opened?}
 
+    D -- No --> E[Display GPIO Open Error]
+    E --> Z([EXIT])
+
+    D -- Yes --> F[Configure GPIO Pins]
+    F --> G[Set All LEDs OFF]
+    G --> H[Initialize DHT11 Sensor]
+
+    H --> I[Read DHT11 Sensor Data]
+    I --> J[Send Start Signal]
+    J --> K[Receive 40-bit Sensor Data]
+    K --> L[Calculate Checksum]
+
+    L --> M{Checksum Valid?}
+    M -- No --> N[Display Sensor Reading Error]
+    N --> O[Turn OFF All LEDs]
+    O --> P[Wait 2 Seconds]
+    P --> I
+
+    M -- Yes --> Q[Extract Temperature and Humidity]
+    Q --> R{Temperature < 30°C?}
+
+    R -- Yes --> S[Turn ON Green LED]
+    S --> T[Display NORMAL Status]
+
+    R -- No --> U{Temperature < 40°C?}
+    U -- Yes --> V[Turn ON Yellow LED]
+    V --> W[Display MODERATE Status]
+
+    U -- No --> X[Turn ON Red LED]
+    X --> Y[Display EXTREME HEAT Status]
+
+    T --> AA{GPIO Operation Successful?}
+    W --> AA
+    Y --> AA
+
+    AA -- Yes --> AB[Wait 2 Seconds]
+    AB --> I
+
+    AA -- No --> AC[Display GPIO Output Error]
+    AC --> AD[Turn OFF All LEDs]
+    AD --> AE[Close GPIO Resource Manager]
+    AE --> Z
+```
 ## Block Diagram
 
 ```text
@@ -225,6 +230,339 @@ Used to measure elapsed time while reading the DHT11 sensor's data pulses.
 - If the sensor reading fails, all LEDs are switched OFF.
 - The application waits for two seconds before attempting another reading.
 - GPIO communication errors are checked during operation.
+
+
+## 13. Source Code
+
+The following Embedded C program implements temperature and humidity monitoring using the DHT11 sensor and controls three LEDs based on predefined temperature thresholds. QNX message passing is used for GPIO communication.
+
+### Program
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+#include <sys/neutrino.h>
+#include <sys/iomsg.h>
+#include <sys/iomgr.h>
+
+/* GPIO pins */
+#define DHT11_PIN   4
+#define GREEN_LED   17
+#define YELLOW_LED  27
+#define RED_LED     22
+
+/* Temperature thresholds */
+#define NORMAL_TEMP 30.0f
+#define HIGH_TEMP   40.0f
+
+#define INPUT       0
+#define OUTPUT      1
+#define LOW         0
+#define HIGH        1
+
+/* QNX GPIO commands */
+#define GPIO_MANAGER (_IOMGR_PRIVATE_BASE + 35)
+
+#define GPIO_SET_MODE 0
+#define GPIO_WRITE    2
+#define GPIO_READ     3
+
+static int gpio_fd = -1;
+
+typedef struct
+{
+    struct _io_msg hdr;
+    unsigned gpio;
+    unsigned value;
+} gpio_message_t;
+
+
+/* Configure GPIO direction */
+int gpio_mode(unsigned pin, unsigned mode)
+{
+    gpio_message_t msg = {0};
+
+    msg.hdr.type = _IO_MSG;
+    msg.hdr.mgrid = GPIO_MANAGER;
+    msg.hdr.subtype = GPIO_SET_MODE;
+
+    msg.gpio = pin;
+    msg.value = mode;
+
+    return MsgSend(gpio_fd, &msg,
+                   sizeof(msg), NULL, 0);
+}
+
+
+/* Write GPIO output */
+int gpio_write(unsigned pin, unsigned value)
+{
+    gpio_message_t msg = {0};
+
+    msg.hdr.type = _IO_MSG;
+    msg.hdr.mgrid = GPIO_MANAGER;
+    msg.hdr.subtype = GPIO_WRITE;
+
+    msg.gpio = pin;
+    msg.value = value;
+
+    return MsgSend(gpio_fd, &msg,
+                   sizeof(msg), NULL, 0);
+}
+
+
+/* Read GPIO input */
+int gpio_read(unsigned pin)
+{
+    gpio_message_t msg = {0};
+
+    msg.hdr.type = _IO_MSG;
+    msg.hdr.mgrid = GPIO_MANAGER;
+    msg.hdr.subtype = GPIO_READ;
+
+    msg.gpio = pin;
+    msg.value = 1;
+
+    if (MsgSend(gpio_fd, &msg, sizeof(msg),
+                &msg, sizeof(msg)) != 0)
+    {
+        return -1;
+    }
+
+    return (int)msg.value;
+}
+
+
+/* Time in microseconds */
+uint64_t micros(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return (uint64_t)ts.tv_sec * 1000000ULL
+           + ts.tv_nsec / 1000ULL;
+}
+
+
+/* Wait for GPIO signal */
+int wait_level(int level, unsigned timeout_us)
+{
+    uint64_t start = micros();
+
+    while (1)
+    {
+        int state = gpio_read(DHT11_PIN);
+
+        if (state < 0)
+            return -1;
+
+        if (state == level)
+            return 0;
+
+        if (micros() - start >= timeout_us)
+            return -1;
+    }
+}
+
+
+/* Read DHT11 temperature and humidity */
+int dht11_read(float *temperature,
+               float *humidity)
+{
+    uint8_t data[5] = {0};
+    uint64_t start;
+    uint64_t duration;
+
+    /* Send start signal */
+    if (gpio_mode(DHT11_PIN, OUTPUT) != 0)
+        return -1;
+
+    if (gpio_write(DHT11_PIN, LOW) != 0)
+        return -1;
+
+    usleep(20000);
+
+    /* Release DATA pin */
+    if (gpio_mode(DHT11_PIN, INPUT) != 0)
+        return -1;
+
+    /* Wait for DHT11 response */
+    if (wait_level(LOW, 200) != 0)
+        return -1;
+
+    if (wait_level(HIGH, 200) != 0)
+        return -1;
+
+    if (wait_level(LOW, 200) != 0)
+        return -1;
+
+    /* Receive 40 bits */
+    for (int i = 0; i < 40; i++)
+    {
+        if (wait_level(HIGH, 150) != 0)
+            return -1;
+
+        start = micros();
+
+        if (wait_level(LOW, 150) != 0)
+            return -1;
+
+        duration = micros() - start;
+
+        data[i / 8] <<= 1;
+
+        if (duration > 45)
+        {
+            data[i / 8] |= 1;
+        }
+    }
+
+    /* Check sensor data */
+    uint8_t checksum =
+        (uint8_t)(data[0] + data[1] +
+                  data[2] + data[3]);
+
+    if (checksum != data[4])
+        return -2;
+
+    *humidity = data[0] + data[1] / 10.0f;
+
+    *temperature =
+        (data[2] & 0x7F) + data[3] / 10.0f;
+
+    if (data[2] & 0x80)
+        *temperature = -*temperature;
+
+    return 0;
+}
+
+
+/* Control the three LEDs */
+int set_leds(int green, int yellow, int red)
+{
+    int error = 0;
+
+    error |= gpio_write(GREEN_LED, green);
+    error |= gpio_write(YELLOW_LED, yellow);
+    error |= gpio_write(RED_LED, red);
+
+    return error;
+}
+
+
+/* Main program */
+int main(void)
+{
+    float temperature = 0.0f;
+    float humidity = 0.0f;
+    int status;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    printf("================================\n");
+    printf(" TEMPERATURE MONITORING SYSTEM\n");
+    printf(" Raspberry Pi - QNX RTOS\n");
+    printf("================================\n");
+
+    /* Open GPIO resource manager */
+    gpio_fd = open("/dev/gpio/msg", O_RDWR);
+
+    if (gpio_fd < 0)
+    {
+        perror("GPIO open failed");
+        return EXIT_FAILURE;
+    }
+
+    /* Initialize GPIO pins */
+    if (gpio_mode(GREEN_LED, OUTPUT) != 0 ||
+        gpio_mode(YELLOW_LED, OUTPUT) != 0 ||
+        gpio_mode(RED_LED, OUTPUT) != 0 ||
+        gpio_mode(DHT11_PIN, INPUT) != 0)
+    {
+        printf("GPIO initialization failed\n");
+
+        close(gpio_fd);
+        return EXIT_FAILURE;
+    }
+
+    /* Initially all LEDs OFF */
+    if (set_leds(LOW, LOW, LOW) != 0)
+    {
+        printf("GPIO output failed\n");
+        close(gpio_fd);
+        return EXIT_FAILURE;
+    }
+
+    sleep(2);
+
+    while (1)
+    {
+        status = dht11_read(&temperature,
+                            &humidity);
+
+        if (status != 0)
+        {
+            printf("DHT11 reading failed: %d\n",
+                   status);
+
+            /* Switch off LEDs on sensor failure */
+            if (set_leds(LOW, LOW, LOW) != 0)
+                break;
+
+            sleep(2);
+            continue;
+        }
+
+        printf("\nTemperature : %.1f C\n",
+               temperature);
+
+        printf("Humidity    : %.1f %%\n",
+               humidity);
+
+        if (temperature < NORMAL_TEMP)
+        {
+            status = set_leds(HIGH, LOW, LOW);
+
+            printf("Status: NORMAL\n");
+            printf("GREEN LED ON\n");
+        }
+        else if (temperature < HIGH_TEMP)
+        {
+            status = set_leds(LOW, HIGH, LOW);
+
+            printf("Status: MODERATE\n");
+            printf("YELLOW LED ON\n");
+        }
+        else
+        {
+            status = set_leds(LOW, LOW, HIGH);
+
+            printf("Status: EXTREME HEAT\n");
+            printf("RED LED ON\n");
+        }
+
+        if (status != 0)
+        {
+            printf("GPIO output failed\n");
+            break;
+        }
+
+        sleep(2);
+    }
+
+    /* Turn OFF all LEDs before exit */
+    set_leds(LOW, LOW, LOW);
+
+    close(gpio_fd);
+
+    return EXIT_SUCCESS;
+}
+```
 
 ## Output
 ### Hardware Demonstration
