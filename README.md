@@ -48,57 +48,86 @@ The system uses a DHT11 sensor to periodically monitor temperature and humidity.
 
 The DHT11 sensor collects environmental data and sends it to the Raspberry Pi. The QNX application processes the readings and communicates with the GPIO resource manager using message passing. The appropriate LED is activated according to the temperature range.
 
-### Architecture Diagram
+
+## QNX Architecture and Communication Flow
 
 ```mermaid
 flowchart TD
-    A([START]) --> B[Initialize QNX Application]
-    B --> C[Open GPIO Resource Manager]
-    C --> D{GPIO Manager Opened?}
+    A([Start]) --> B[QNX Neutrino RTOS]
+    B --> C[Execute Embedded C Application]
+    C --> D[Open GPIO Resource Manager]
+    D --> E["open(/dev/gpio/msg)"]
+    E --> F[Configure GPIO Pins]
 
-    D -- No --> E[Display GPIO Open Error]
-    E --> Z([EXIT])
+    F --> G[Prepare GPIO Message]
+    G --> H["Set _io_msg Header"]
+    H --> I[Set GPIO Manager ID]
+    I --> J[Set Command Subtype]
 
-    D -- Yes --> F[Configure GPIO Pins]
-    F --> G[Set All LEDs OFF]
-    G --> H[Initialize DHT11 Sensor]
+    J --> K["MsgSend() - QNX IPC"]
+    K --> L[GPIO Resource Manager]
+    L --> M[Perform GPIO Read / Write]
+    M --> N[Send Response]
 
-    H --> I[Read DHT11 Sensor Data]
-    I --> J[Send Start Signal]
-    J --> K[Receive 40-bit Sensor Data]
-    K --> L[Calculate Checksum]
+    N --> O[DHT11 Sensor Data Processing]
+    O --> P["CLOCK_MONOTONIC - Pulse Timing"]
+    P --> Q[Temperature Decision]
 
-    L --> M{Checksum Valid?}
-    M -- No --> N[Display Sensor Reading Error]
-    N --> O[Turn OFF All LEDs]
-    O --> P[Wait 2 Seconds]
-    P --> I
+    Q --> R{Temperature Range}
+    R -->|Below 30°C| S[Green LED]
+    R -->|30°C to below 40°C| T[Yellow LED]
+    R -->|40°C and above| U[Red LED]
 
-    M -- Yes --> Q[Extract Temperature and Humidity]
-    Q --> R{Temperature < 30°C?}
-
-    R -- Yes --> S[Turn ON Green LED]
-    S --> T[Display NORMAL Status]
-
-    R -- No --> U{Temperature < 40°C?}
-    U -- Yes --> V[Turn ON Yellow LED]
-    V --> W[Display MODERATE Status]
-
-    U -- No --> X[Turn ON Red LED]
-    X --> Y[Display EXTREME HEAT Status]
-
-    T --> AA{GPIO Operation Successful?}
-    W --> AA
-    Y --> AA
-
-    AA -- Yes --> AB[Wait 2 Seconds]
-    AB --> I
-
-    AA -- No --> AC[Display GPIO Output Error]
-    AC --> AD[Turn OFF All LEDs]
-    AD --> AE[Close GPIO Resource Manager]
-    AE --> Z
+    S --> V[Wait 2 Seconds]
+    T --> V
+    U --> V
+    V --> G
 ```
+
+## QNX Concepts and Implementation
+
+The main focus of this project is the implementation of QNX Neutrino RTOS concepts for hardware communication and GPIO control.
+
+### 1. QNX Neutrino RTOS
+The application is developed using Embedded C and runs in the QNX Neutrino RTOS environment.
+
+### 2. Inter-Process Communication (IPC)
+QNX message passing is used to communicate with the GPIO resource manager. The `MsgSend()` function sends GPIO commands and waits for a response.
+
+### 3. Resource Manager
+The application accesses the GPIO resource manager through the device path `/dev/gpio/msg`, using the `open()` system call.
+
+### 4. Message Structure
+A custom message structure containing the GPIO pin number and its value is used to communicate GPIO operations.
+
+### 5. GPIO Message Operations
+
+Three command subtypes are defined:
+
+- `GPIO_SET_MODE` – Configures GPIO pin direction.
+- `GPIO_WRITE` – Controls LED output.
+- `GPIO_READ` – Reads the DHT11 data pin.
+
+### 6. Timing Services
+The `clock_gettime()` function with `CLOCK_MONOTONIC` is used to measure signal pulse durations while receiving DHT11 sensor data.
+
+### 7. Microkernel Architecture
+QNX Neutrino follows a microkernel architecture. The application uses QNX system services and message-passing mechanisms to access hardware resources.
+
+### Key QNX Implementation
+
+| QNX Concept | Function / Implementation |
+|---|---|
+| IPC | `MsgSend()` |
+| Resource Manager Access | `open("/dev/gpio/msg", O_RDWR)` |
+| Message Structure | `gpio_message_t` |
+| GPIO Configuration | `GPIO_SET_MODE` |
+| GPIO Output | `GPIO_WRITE` |
+| GPIO Input | `GPIO_READ` |
+| Timing Service | `clock_gettime(CLOCK_MONOTONIC, ...)` |
+
+**Key Highlight:** This project demonstrates QNX message-based communication between an Embedded C application and a GPIO resource manager for sensor interfacing and hardware control.
+
 ## Block Diagram
 
 ```text
